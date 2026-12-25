@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Windscribe Tester</string>
-    <string name="app_subtitle">Deep multi-IP Windscribe scanner across 66 regions</string>
+    <string name="app_subtitle">Deep multi-IP &amp; all-port Windscribe scanner (v1.2)</string>
     <string name="vpn_warning">Turn OFF any active VPN before scanning so tests measure your real network.</string>
     <string name="filter_usa">USA</string>
     <string name="filter_my_plan">My Plan (14)</string>
@@ -9,10 +9,12 @@
     <string name="depth_fast">Fast (1/loc)</string>
     <string name="depth_deep">Deep (5/loc)</string>
     <string name="depth_ultra">Ultra (All IPs)</string>
+    <string name="ports_core">Core Ports (5)</string>
+    <string name="ports_all">All Ports (12)</string>
     <string name="sort_ping">Best Ping</string>
     <string name="sort_usa">USA Priority</string>
     <string name="btn_start_scan">Start Scan</string>
     <string name="btn_stop_scan">Stop</string>
     <string name="btn_add_server">+ Server</string>
-    <string name="status_idle">Ready. Pick scope &amp; depth, then tap Start Scan.</string>
+    <string name="status_idle">Ready. Pick scope, depth &amp; ports, then tap Start Scan.</string>
 </resources>

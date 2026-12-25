@@ -33,6 +33,10 @@ class MainActivity : AppCompatActivity() {
         DEEP(5),
         ULTRA(0)
     }
+    private enum class PortMode(val ports: List<Int>) {
+        CORE(CORE_PORTS),
+        ALL(ALL_WINDSCRIBE_PORTS)
+    }
     private enum class SortMode { PING, USA_PRIORITY }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -43,16 +47,19 @@ class MainActivity : AppCompatActivity() {
 
     private var filterMode = FilterMode.MY_PLAN
     private var depthMode = DepthMode.DEEP
+    private var portMode = PortMode.ALL
     private var sortMode = SortMode.PING
     private var lastRenderMs = 0L
 
     private lateinit var toggleFilter: MaterialButtonToggleGroup
     private lateinit var toggleDepth: MaterialButtonToggleGroup
+    private lateinit var togglePorts: MaterialButtonToggleGroup
     private lateinit var toggleSort: MaterialButtonToggleGroup
     private lateinit var btnScan: MaterialButton
     private lateinit var btnAddServer: MaterialButton
     private lateinit var progressBar: LinearProgressIndicator
     private lateinit var tvStatus: TextView
+    private lateinit var tvPortSummary: TextView
     private lateinit var recyclerResults: RecyclerView
     private val adapter = ResultAdapter()
 
@@ -62,11 +69,13 @@ class MainActivity : AppCompatActivity() {
 
         toggleFilter = findViewById(R.id.toggleFilter)
         toggleDepth = findViewById(R.id.toggleDepth)
+        togglePorts = findViewById(R.id.togglePorts)
         toggleSort = findViewById(R.id.toggleSort)
         btnScan = findViewById(R.id.btnScan)
         btnAddServer = findViewById(R.id.btnAddServer)
         progressBar = findViewById(R.id.progressBar)
         tvStatus = findViewById(R.id.tvStatus)
+        tvPortSummary = findViewById(R.id.tvPortSummary)
         recyclerResults = findViewById(R.id.recyclerResults)
 
         recyclerResults.layoutManager = LinearLayoutManager(this)
@@ -80,6 +89,7 @@ class MainActivity : AppCompatActivity() {
                     else -> FilterMode.MY_PLAN
                 }
                 renderResults()
+                updatePortSummary()
             }
         }
 
@@ -90,6 +100,12 @@ class MainActivity : AppCompatActivity() {
                     R.id.btnDepthUltra -> DepthMode.ULTRA
                     else -> DepthMode.DEEP
                 }
+            }
+        }
+
+        togglePorts.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (isChecked) {
+                portMode = if (checkedId == R.id.btnPortsCore) PortMode.CORE else PortMode.ALL
             }
         }
 
@@ -124,8 +140,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val selectedPorts = portMode.ports
         latestResults.clear()
         adapter.submitList(emptyList())
+        tvPortSummary.visibility = View.GONE
         lastRenderMs = 0L
 
         btnScan.text = getString(R.string.btn_stop_scan)
@@ -153,24 +171,27 @@ class MainActivity : AppCompatActivity() {
             progressBar.isIndeterminate = false
             progressBar.max = totalIps
             progressBar.progress = 0
-            tvStatus.text = "Found $totalIps IP(s) across ${targets.size} region(s). Scanning..."
+            tvStatus.text = "Found $totalIps IP(s). Probing ${selectedPorts.size} ports each..."
             renderResults()
 
-            val semaphore = Semaphore(10)
+            // 8 concurrent IPs x 12 parallel TCP sockets = max 96 sockets.
+            val concurrency = if (selectedPorts.size > 6) 8 else 10
+            val semaphore = Semaphore(concurrency)
             var completed = 0
 
             val deferreds = expandedTargets.map { expanded ->
                 async {
                     semaphore.withPermit {
-                        val res = ServerProber.probeExpandedTarget(expanded)
+                        val res = ServerProber.probeExpandedTarget(expanded, selectedPorts)
                         completed += 1
                         latestResults.add(res)
                         progressBar.progress = completed
-                        tvStatus.text = "Scanned $completed/$totalIps IPs (${expanded.target.name})..."
+                        tvStatus.text = "Scanned $completed/$totalIps IPs (${expanded.target.name}, ${selectedPorts.size} ports)..."
                         val now = SystemClock.elapsedRealtime()
                         if (now - lastRenderMs >= 250L || completed == totalIps) {
                             lastRenderMs = now
                             renderResults()
+                            updatePortSummary()
                         }
                         res
                     }
@@ -179,12 +200,11 @@ class MainActivity : AppCompatActivity() {
             deferreds.awaitAll()
 
             renderResults()
+            updatePortSummary()
             val reachableCount = latestResults.count { it.isReachable }
-            val tlsOpenCount = latestResults.count {
-                it.tls443Status == TlsStatus.OK || it.tls443Status == TlsStatus.TLS_RESP
-            }
+            val tlsOpenCount = latestResults.count { it.hasTlsOpen }
             val dnsFailSuffix = if (failedDns.isNotEmpty()) ", ${failedDns.size} DNS fail" else ""
-            tvStatus.text = "Done: $reachableCount/$totalIps IPs reachable ($tlsOpenCount open on TLS 443$dnsFailSuffix)."
+            tvStatus.text = "Done: $reachableCount/$totalIps IPs reachable ($tlsOpenCount TLS open$dnsFailSuffix)."
             progressBar.visibility = View.GONE
             btnScan.text = getString(R.string.btn_start_scan)
         }
@@ -197,21 +217,49 @@ class MainActivity : AppCompatActivity() {
         progressBar.visibility = View.GONE
         btnScan.text = getString(R.string.btn_start_scan)
         renderResults()
+        updatePortSummary()
         tvStatus.text = "Scan stopped (${latestResults.size} tested)."
     }
 
-    private fun renderResults() {
-        val filtered = when (filterMode) {
+    private fun currentFilteredResults(): List<ProbeResult> {
+        return when (filterMode) {
             FilterMode.USA_ONLY -> latestResults.filter { it.target.isUsa }
             FilterMode.MY_PLAN -> latestResults.filter { it.target.isMyPlan }
             FilterMode.ALL -> latestResults
         }
+    }
+
+    private fun updatePortSummary() {
+        val filtered = currentFilteredResults()
+        if (filtered.isEmpty()) {
+            tvPortSummary.visibility = View.GONE
+            return
+        }
+        val counts = mutableMapOf<Int, Int>()
+        for (res in filtered) {
+            for (port in res.openPorts.keys) {
+                counts[port] = (counts[port] ?: 0) + 1
+            }
+        }
+        tvPortSummary.visibility = View.VISIBLE
+        if (counts.isEmpty()) {
+            tvPortSummary.text = "Open ports: none found yet"
+        } else {
+            val ranked = counts.entries
+                .sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenBy { it.key })
+                .joinToString("  ") { "${it.key}(${it.value})" }
+            tvPortSummary.text = "Open ports: $ranked"
+        }
+    }
+
+    private fun renderResults() {
+        val filtered = currentFilteredResults()
 
         val sorted = when (sortMode) {
             SortMode.PING -> filtered.sortedWith(
                 compareBy<ProbeResult>(
                     { !it.isReachable },
-                    { !(it.tls443Status == TlsStatus.OK || it.tls443Status == TlsStatus.TLS_RESP) },
+                    { !it.hasTlsOpen },
                     { it.bestMs ?: Long.MAX_VALUE },
                     { it.target.usaPriority }
                 )

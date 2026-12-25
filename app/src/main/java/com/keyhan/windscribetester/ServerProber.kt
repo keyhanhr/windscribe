@@ -21,9 +21,8 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 object ServerProber {
-    private const val TCP_443_TIMEOUT_MS = 2500
-    private const val TLS_443_TIMEOUT_MS = 3000
-    private const val FALLBACK_TCP_TIMEOUT_MS = 2000
+    private const val TCP_TIMEOUT_MS = 2200
+    private const val TLS_TIMEOUT_MS = 2800
 
     /**
      * Resolves all IPv4 addresses for each region hostname.
@@ -69,6 +68,7 @@ object ServerProber {
                         target = target,
                         dnsIp = null,
                         tls443Status = TlsStatus.BLOCKED,
+                        tls8443Status = TlsStatus.BLOCKED,
                         recommendation = if (ips == null) {
                             "DNS Failed (try DoH or VPN DNS)"
                         } else {
@@ -97,44 +97,79 @@ object ServerProber {
         expandedList to failedDns
     }
 
-    suspend fun probeExpandedTarget(expanded: ExpandedTarget): ProbeResult = withContext(Dispatchers.IO) {
+    suspend fun probeExpandedTarget(
+        expanded: ExpandedTarget,
+        ports: List<Int>
+    ): ProbeResult = withContext(Dispatchers.IO) {
         val target = expanded.target
         val ip = expanded.resolvedIp
 
-        val tcp443Ms = probeTcp(ip, 443, TCP_443_TIMEOUT_MS)
-        val (tlsStatus, tlsMs) = if (tcp443Ms != null) {
-            probeTls(ip, target.hostname, 443, TLS_443_TIMEOUT_MS)
-        } else {
-            TlsStatus.BLOCKED to null
+        // Probe all requested TCP ports in parallel so 12 ports take ~2.2s total.
+        val tcpResults = coroutineScope {
+            ports.map { port ->
+                async { port to probeTcp(ip, port, TCP_TIMEOUT_MS) }
+            }.awaitAll()
         }
-        val tcp80Ms = probeTcp(ip, 80, FALLBACK_TCP_TIMEOUT_MS)
-        val tcp1194Ms = probeTcp(ip, 1194, FALLBACK_TCP_TIMEOUT_MS)
-        val tcp8443Ms = probeTcp(ip, 8443, FALLBACK_TCP_TIMEOUT_MS)
 
-        val candidates = listOfNotNull(tlsMs, tcp443Ms, tcp8443Ms, tcp80Ms, tcp1194Ms)
+        val openPorts = LinkedHashMap<Int, Long>()
+        for ((port, ms) in tcpResults) {
+            if (ms != null) {
+                openPorts[port] = ms
+            }
+        }
+
+        // Run TLS handshake probes on 443 and 8443 in parallel when open.
+        val (tls443Pair, tls8443Pair) = coroutineScope {
+            val d443 = async {
+                if (openPorts.containsKey(443)) {
+                    probeTls(ip, target.hostname, 443, TLS_TIMEOUT_MS)
+                } else {
+                    TlsStatus.BLOCKED to null
+                }
+            }
+            val d8443 = async {
+                if (openPorts.containsKey(8443)) {
+                    probeTls(ip, target.hostname, 8443, TLS_TIMEOUT_MS)
+                } else {
+                    TlsStatus.BLOCKED to null
+                }
+            }
+            d443.await() to d8443.await()
+        }
+
+        val (tls443Status, tls443Ms) = tls443Pair
+        val (tls8443Status, tls8443Ms) = tls8443Pair
+
+        val tls443Open = tls443Status == TlsStatus.OK || tls443Status == TlsStatus.TLS_RESP
+        val tls8443Open = tls8443Status == TlsStatus.OK || tls8443Status == TlsStatus.TLS_RESP
+
         val bestMs = when {
-            tlsMs != null && (tlsStatus == TlsStatus.OK || tlsStatus == TlsStatus.TLS_RESP) -> tlsMs
-            tcp443Ms != null -> tcp443Ms
-            else -> candidates.minOrNull()
+            tls443Ms != null && tls443Open -> tls443Ms
+            tls8443Ms != null && tls8443Open -> tls8443Ms
+            tls443Open && openPorts.containsKey(443) -> openPorts[443]
+            tls8443Open && openPorts.containsKey(8443) -> openPorts[8443]
+            else -> openPorts.values.minOrNull()
         }
 
-        val isReachable = bestMs != null
+        val isReachable = openPorts.isNotEmpty()
         val recommendations = mutableListOf<String>()
+
         when {
-            tlsStatus == TlsStatus.OK || tlsStatus == TlsStatus.TLS_RESP -> {
-                recommendations.add("Stealth:443 / WStunnel:443 / TCP:443")
-            }
-            tcp443Ms != null -> {
-                recommendations.add("TCP:443 (TLS DPI possible)")
-            }
+            tls443Open -> recommendations.add("Stealth:443 / WStunnel:443 / TCP:443")
+            openPorts.containsKey(443) -> recommendations.add("TCP:443 (TLS DPI?)")
         }
-        if (tcp8443Ms != null) {
-            recommendations.add("Stealth:8443")
+
+        when {
+            tls8443Open -> recommendations.add("Stealth:8443 / WStunnel:8443")
+            openPorts.containsKey(8443) -> recommendations.add("Stealth:8443")
         }
-        if (tcp80Ms != null) {
-            recommendations.add("TCP:80 / Stealth:80")
+
+        val altStealthPorts = openPorts.keys.filter { it != 443 && it != 8443 && it != 1194 }
+        for (port in altStealthPorts.take(4)) {
+            recommendations.add("Stealth/TCP:$port")
         }
-        if (tcp1194Ms != null) {
+
+        if (openPorts.containsKey(1194)) {
             recommendations.add("TCP:1194")
         }
 
@@ -149,12 +184,11 @@ object ServerProber {
             dnsIp = ip,
             nodeIndex = expanded.nodeIndex,
             nodeTotal = expanded.nodeTotal,
-            tcp443Ms = tcp443Ms,
-            tls443Ms = tlsMs,
-            tls443Status = tlsStatus,
-            tcp80Ms = tcp80Ms,
-            tcp1194Ms = tcp1194Ms,
-            tcp8443Ms = tcp8443Ms,
+            openPorts = openPorts,
+            tls443Ms = tls443Ms,
+            tls443Status = tls443Status,
+            tls8443Ms = tls8443Ms,
+            tls8443Status = tls8443Status,
             bestMs = bestMs,
             recommendation = recommendationText,
             isReachable = isReachable

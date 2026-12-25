@@ -1,5 +1,12 @@
 package com.keyhan.windscribetester
 
+val CORE_PORTS = listOf(443, 8443, 80, 587, 1194)
+
+val ALL_WINDSCRIBE_PORTS = listOf(
+    443, 8443, 80, 587, 1194,
+    8080, 21, 22, 123, 143, 3306, 54783
+)
+
 data class ServerTarget(
     val name: String,
     val region: String,
@@ -30,16 +37,21 @@ data class ProbeResult(
     val dnsIp: String? = null,
     val nodeIndex: Int = 1,
     val nodeTotal: Int = 1,
-    val tcp443Ms: Long? = null,
+    val openPorts: Map<Int, Long> = emptyMap(),
     val tls443Ms: Long? = null,
-    val tls443Status: TlsStatus = TlsStatus.TIMEOUT,
-    val tcp80Ms: Long? = null,
-    val tcp1194Ms: Long? = null,
-    val tcp8443Ms: Long? = null,
+    val tls443Status: TlsStatus = TlsStatus.BLOCKED,
+    val tls8443Ms: Long? = null,
+    val tls8443Status: TlsStatus = TlsStatus.BLOCKED,
     val bestMs: Long? = null,
     val recommendation: String = "Blocked / Unreachable",
     val isReachable: Boolean = false
-)
+) {
+    val hasTlsOpen: Boolean
+        get() = tls443Status == TlsStatus.OK ||
+            tls443Status == TlsStatus.TLS_RESP ||
+            tls8443Status == TlsStatus.OK ||
+            tls8443Status == TlsStatus.TLS_RESP
+}
 
 val DEFAULT_SERVERS = listOf(
     // My Plan (Free + Purchased: 14 regions)

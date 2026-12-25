@@ -42,19 +42,22 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.ViewHolder>() {
             "${result.target.hostname}  (no DNS)"
         }
 
-        holder.tvTcp443.text = "TCP 443: ${result.tcp443Ms?.let { "${it} ms" } ?: "fail"}"
-        val tlsLabel = when (result.tls443Status) {
-            TlsStatus.OK -> result.tls443Ms?.let { "${it} ms" } ?: "OK"
-            TlsStatus.TLS_RESP -> "TLS resp"
-            TlsStatus.BLOCKED -> "blocked"
-            TlsStatus.TIMEOUT -> "timeout"
-        }
-        holder.tvTls443.text = "TLS 443: $tlsLabel"
+        val tls443Label = formatTlsLabel(result.tls443Status, result.tls443Ms, result.openPorts[443])
+        holder.tvTcp443.text = "TLS 443: $tls443Label"
 
-        val tcp80Str = result.tcp80Ms?.let { "${it}ms" } ?: "x"
-        val tcp1194Str = result.tcp1194Ms?.let { "${it}ms" } ?: "x"
-        val tcp8443Str = result.tcp8443Ms?.let { "${it}ms" } ?: "x"
-        holder.tvOtherPorts.text = "80: $tcp80Str  |  1194: $tcp1194Str  |  8443: $tcp8443Str"
+        if (result.openPorts.containsKey(8443) || result.tls8443Ms != null) {
+            val tls8443Label = formatTlsLabel(result.tls8443Status, result.tls8443Ms, result.openPorts[8443])
+            holder.tvTls443.text = "TLS 8443: $tls8443Label"
+        } else {
+            val tcp443Str = result.openPorts[443]?.let { "${it} ms" } ?: "closed"
+            holder.tvTls443.text = "TCP 443: $tcp443Str"
+        }
+
+        holder.tvOtherPorts.text = if (result.openPorts.isEmpty()) {
+            "No open TCP/TLS ports"
+        } else {
+            "Open: " + result.openPorts.entries.joinToString(", ") { (port, ms) -> "$port(${ms}ms)" }
+        }
         holder.tvRecommendation.text = "Try: ${result.recommendation}"
 
         val badgeText: String
@@ -62,7 +65,7 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.ViewHolder>() {
         val badgeBgColor: Int
 
         when {
-            result.tls443Status == TlsStatus.OK || result.tls443Status == TlsStatus.TLS_RESP -> {
+            result.hasTlsOpen -> {
                 badgeText = result.bestMs?.let { "${it} ms" } ?: "OPEN"
                 badgeTextColor = ContextCompat.getColor(ctx, R.color.status_ok)
                 badgeBgColor = ContextCompat.getColor(ctx, R.color.status_ok_bg)
@@ -87,6 +90,15 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.ViewHolder>() {
         }
         holder.tvStatusBadge.background = bg
         holder.tvRecommendation.setTextColor(badgeTextColor)
+    }
+
+    private fun formatTlsLabel(status: TlsStatus, tlsMs: Long?, tcpMs: Long?): String {
+        return when (status) {
+            TlsStatus.OK -> tlsMs?.let { "${it} ms" } ?: "OK"
+            TlsStatus.TLS_RESP -> "TLS resp"
+            TlsStatus.TIMEOUT -> "timeout"
+            TlsStatus.BLOCKED -> if (tcpMs != null) "DPI/blocked" else "closed"
+        }
     }
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
