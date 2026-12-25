@@ -2,8 +2,14 @@ package com.keyhan.windscribetester
 
 import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -15,30 +21,85 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 object ServerProber {
-    private const val TCP_443_TIMEOUT_MS = 3500
-    private const val TLS_443_TIMEOUT_MS = 4000
-    private const val FALLBACK_TCP_TIMEOUT_MS = 2500
+    private const val TCP_443_TIMEOUT_MS = 2500
+    private const val TLS_443_TIMEOUT_MS = 3000
+    private const val FALLBACK_TCP_TIMEOUT_MS = 2000
 
-    suspend fun probeServer(target: ServerTarget): ProbeResult = withContext(Dispatchers.IO) {
-        val ip = try {
-            InetAddress.getByName(target.hostname).hostAddress
-        } catch (_: UnknownHostException) {
-            return@withContext ProbeResult(
-                target = target,
-                dnsIp = null,
-                tls443Status = TlsStatus.BLOCKED,
-                recommendation = "DNS Failed (try DoH or VPN DNS)",
-                isReachable = false
-            )
-        } catch (_: Exception) {
-            return@withContext ProbeResult(
-                target = target,
-                dnsIp = null,
-                tls443Status = TlsStatus.TIMEOUT,
-                recommendation = "DNS Lookup Error",
-                isReachable = false
-            )
+    /**
+     * Resolves all IPv4 addresses for each region hostname.
+     * [maxIpsPerHost] == 0 means keep ALL resolved IPs.
+     */
+    suspend fun expandTargets(
+        targets: List<ServerTarget>,
+        maxIpsPerHost: Int
+    ): Pair<List<ExpandedTarget>, List<ProbeResult>> = withContext(Dispatchers.IO) {
+        val semaphore = Semaphore(12)
+        val expandedList = mutableListOf<ExpandedTarget>()
+        val failedDns = mutableListOf<ProbeResult>()
+
+        val resolved = coroutineScope {
+            targets.map { target ->
+                async {
+                    semaphore.withPermit {
+                        try {
+                            val ips = InetAddress.getAllByName(target.hostname)
+                                .filterIsInstance<Inet4Address>()
+                                .mapNotNull { it.hostAddress }
+                                .distinct()
+                                .sorted()
+                            if (ips.isEmpty()) {
+                                target to emptyList<String>()
+                            } else {
+                                target to ips
+                            }
+                        } catch (_: UnknownHostException) {
+                            target to null
+                        } catch (_: Exception) {
+                            target to null
+                        }
+                    }
+                }
+            }.awaitAll()
         }
+
+        for ((target, ips) in resolved) {
+            if (ips == null || ips.isEmpty()) {
+                failedDns.add(
+                    ProbeResult(
+                        target = target,
+                        dnsIp = null,
+                        tls443Status = TlsStatus.BLOCKED,
+                        recommendation = if (ips == null) {
+                            "DNS Failed (try DoH or VPN DNS)"
+                        } else {
+                            "No IPv4 Records Found"
+                        },
+                        isReachable = false
+                    )
+                )
+                continue
+            }
+
+            val chosen = if (maxIpsPerHost > 0) ips.take(maxIpsPerHost) else ips
+            val total = chosen.size
+            chosen.forEachIndexed { idx, ip ->
+                expandedList.add(
+                    ExpandedTarget(
+                        target = target,
+                        resolvedIp = ip,
+                        nodeIndex = idx + 1,
+                        nodeTotal = total
+                    )
+                )
+            }
+        }
+
+        expandedList to failedDns
+    }
+
+    suspend fun probeExpandedTarget(expanded: ExpandedTarget): ProbeResult = withContext(Dispatchers.IO) {
+        val target = expanded.target
+        val ip = expanded.resolvedIp
 
         val tcp443Ms = probeTcp(ip, 443, TCP_443_TIMEOUT_MS)
         val (tlsStatus, tlsMs) = if (tcp443Ms != null) {
@@ -48,8 +109,9 @@ object ServerProber {
         }
         val tcp80Ms = probeTcp(ip, 80, FALLBACK_TCP_TIMEOUT_MS)
         val tcp1194Ms = probeTcp(ip, 1194, FALLBACK_TCP_TIMEOUT_MS)
+        val tcp8443Ms = probeTcp(ip, 8443, FALLBACK_TCP_TIMEOUT_MS)
 
-        val candidates = listOfNotNull(tlsMs, tcp443Ms, tcp80Ms, tcp1194Ms)
+        val candidates = listOfNotNull(tlsMs, tcp443Ms, tcp8443Ms, tcp80Ms, tcp1194Ms)
         val bestMs = when {
             tlsMs != null && (tlsStatus == TlsStatus.OK || tlsStatus == TlsStatus.TLS_RESP) -> tlsMs
             tcp443Ms != null -> tcp443Ms
@@ -65,6 +127,9 @@ object ServerProber {
             tcp443Ms != null -> {
                 recommendations.add("TCP:443 (TLS DPI possible)")
             }
+        }
+        if (tcp8443Ms != null) {
+            recommendations.add("Stealth:8443")
         }
         if (tcp80Ms != null) {
             recommendations.add("TCP:80 / Stealth:80")
@@ -82,11 +147,14 @@ object ServerProber {
         ProbeResult(
             target = target,
             dnsIp = ip,
+            nodeIndex = expanded.nodeIndex,
+            nodeTotal = expanded.nodeTotal,
             tcp443Ms = tcp443Ms,
             tls443Ms = tlsMs,
             tls443Status = tlsStatus,
             tcp80Ms = tcp80Ms,
             tcp1194Ms = tcp1194Ms,
+            tcp8443Ms = tcp8443Ms,
             bestMs = bestMs,
             recommendation = recommendationText,
             isReachable = isReachable

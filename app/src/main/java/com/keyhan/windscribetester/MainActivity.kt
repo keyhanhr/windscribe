@@ -1,6 +1,7 @@
 package com.keyhan.windscribetester
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
@@ -26,7 +27,12 @@ import kotlinx.coroutines.sync.withPermit
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class FilterMode { ALL, USA_ONLY }
+    private enum class FilterMode { USA_ONLY, MY_PLAN, ALL }
+    private enum class DepthMode(val maxIpsPerHost: Int) {
+        FAST(1),
+        DEEP(5),
+        ULTRA(0)
+    }
     private enum class SortMode { PING, USA_PRIORITY }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -35,10 +41,13 @@ class MainActivity : AppCompatActivity() {
     private val allServers = DEFAULT_SERVERS.toMutableList()
     private val latestResults = mutableListOf<ProbeResult>()
 
-    private var filterMode = FilterMode.ALL
+    private var filterMode = FilterMode.MY_PLAN
+    private var depthMode = DepthMode.DEEP
     private var sortMode = SortMode.PING
+    private var lastRenderMs = 0L
 
     private lateinit var toggleFilter: MaterialButtonToggleGroup
+    private lateinit var toggleDepth: MaterialButtonToggleGroup
     private lateinit var toggleSort: MaterialButtonToggleGroup
     private lateinit var btnScan: MaterialButton
     private lateinit var btnAddServer: MaterialButton
@@ -52,6 +61,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         toggleFilter = findViewById(R.id.toggleFilter)
+        toggleDepth = findViewById(R.id.toggleDepth)
         toggleSort = findViewById(R.id.toggleSort)
         btnScan = findViewById(R.id.btnScan)
         btnAddServer = findViewById(R.id.btnAddServer)
@@ -64,8 +74,22 @@ class MainActivity : AppCompatActivity() {
 
         toggleFilter.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
-                filterMode = if (checkedId == R.id.btnFilterUsa) FilterMode.USA_ONLY else FilterMode.ALL
+                filterMode = when (checkedId) {
+                    R.id.btnFilterUsa -> FilterMode.USA_ONLY
+                    R.id.btnFilterAll -> FilterMode.ALL
+                    else -> FilterMode.MY_PLAN
+                }
                 renderResults()
+            }
+        }
+
+        toggleDepth.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (isChecked) {
+                depthMode = when (checkedId) {
+                    R.id.btnDepthFast -> DepthMode.FAST
+                    R.id.btnDepthUltra -> DepthMode.ULTRA
+                    else -> DepthMode.DEEP
+                }
             }
         }
 
@@ -91,8 +115,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun startScan() {
         val targets = when (filterMode) {
-            FilterMode.ALL -> allServers.toList()
             FilterMode.USA_ONLY -> allServers.filter { it.isUsa }
+            FilterMode.MY_PLAN -> allServers.filter { it.isMyPlan }
+            FilterMode.ALL -> allServers.toList()
         }
         if (targets.isEmpty()) {
             tvStatus.text = "No servers match the selected filter."
@@ -101,37 +126,65 @@ class MainActivity : AppCompatActivity() {
 
         latestResults.clear()
         adapter.submitList(emptyList())
+        lastRenderMs = 0L
 
         btnScan.text = getString(R.string.btn_stop_scan)
         progressBar.visibility = View.VISIBLE
-        progressBar.max = targets.size
-        progressBar.progress = 0
-        tvStatus.text = "Scanning 0/${targets.size} servers..."
-
-        val semaphore = Semaphore(4)
-        var completed = 0
+        progressBar.isIndeterminate = true
+        tvStatus.text = "Resolving DNS for ${targets.size} region(s)..."
 
         scanJob = uiScope.launch {
-            val deferreds = targets.map { target ->
+            val (expandedTargets, failedDns) = ServerProber.expandTargets(
+                targets = targets,
+                maxIpsPerHost = depthMode.maxIpsPerHost
+            )
+            latestResults.addAll(failedDns)
+
+            val totalIps = expandedTargets.size
+            if (totalIps == 0) {
+                renderResults()
+                progressBar.isIndeterminate = false
+                progressBar.visibility = View.GONE
+                btnScan.text = getString(R.string.btn_start_scan)
+                tvStatus.text = "DNS failed for all ${targets.size} region(s)."
+                return@launch
+            }
+
+            progressBar.isIndeterminate = false
+            progressBar.max = totalIps
+            progressBar.progress = 0
+            tvStatus.text = "Found $totalIps IP(s) across ${targets.size} region(s). Scanning..."
+            renderResults()
+
+            val semaphore = Semaphore(10)
+            var completed = 0
+
+            val deferreds = expandedTargets.map { expanded ->
                 async {
                     semaphore.withPermit {
-                        val res = ServerProber.probeServer(target)
+                        val res = ServerProber.probeExpandedTarget(expanded)
                         completed += 1
                         latestResults.add(res)
                         progressBar.progress = completed
-                        tvStatus.text = "Scanned $completed/${targets.size} (${target.name})..."
-                        renderResults()
+                        tvStatus.text = "Scanned $completed/$totalIps IPs (${expanded.target.name})..."
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastRenderMs >= 250L || completed == totalIps) {
+                            lastRenderMs = now
+                            renderResults()
+                        }
                         res
                     }
                 }
             }
             deferreds.awaitAll()
 
+            renderResults()
             val reachableCount = latestResults.count { it.isReachable }
             val tlsOpenCount = latestResults.count {
                 it.tls443Status == TlsStatus.OK || it.tls443Status == TlsStatus.TLS_RESP
             }
-            tvStatus.text = "Done: $reachableCount/${targets.size} reachable ($tlsOpenCount open on TLS 443)."
+            val dnsFailSuffix = if (failedDns.isNotEmpty()) ", ${failedDns.size} DNS fail" else ""
+            tvStatus.text = "Done: $reachableCount/$totalIps IPs reachable ($tlsOpenCount open on TLS 443$dnsFailSuffix)."
             progressBar.visibility = View.GONE
             btnScan.text = getString(R.string.btn_start_scan)
         }
@@ -140,15 +193,18 @@ class MainActivity : AppCompatActivity() {
     private fun stopScan() {
         scanJob?.cancel()
         scanJob = null
+        progressBar.isIndeterminate = false
         progressBar.visibility = View.GONE
         btnScan.text = getString(R.string.btn_start_scan)
+        renderResults()
         tvStatus.text = "Scan stopped (${latestResults.size} tested)."
     }
 
     private fun renderResults() {
         val filtered = when (filterMode) {
-            FilterMode.ALL -> latestResults
             FilterMode.USA_ONLY -> latestResults.filter { it.target.isUsa }
+            FilterMode.MY_PLAN -> latestResults.filter { it.target.isMyPlan }
+            FilterMode.ALL -> latestResults
         }
 
         val sorted = when (sortMode) {
@@ -210,7 +266,7 @@ class MainActivity : AppCompatActivity() {
                     host.contains("us-west", true) || region.contains("west", true) -> 3
                     else -> 99
                 }
-                allServers.add(ServerTarget(name, region, host, usaPriority))
+                allServers.add(ServerTarget(name, region, host, usaPriority, isMyPlan = true))
                 tvStatus.text = "Added '$name'. Tap Start Scan to test it."
             }
             .setNegativeButton("Cancel", null)

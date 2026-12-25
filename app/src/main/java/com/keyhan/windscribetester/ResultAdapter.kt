@@ -30,10 +30,14 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.ViewHolder>() {
         val ctx = holder.itemView.context
 
         holder.tvRank.text = "#${position + 1}"
-        holder.tvServerName.text = result.target.name
+        holder.tvServerName.text = if (result.nodeTotal > 1) {
+            "${result.target.name} (#${result.nodeIndex}/${result.nodeTotal})"
+        } else {
+            result.target.name
+        }
         holder.tvRegion.text = result.target.region
         holder.tvHostIp.text = if (result.dnsIp != null) {
-            "${result.target.hostname}  (${result.dnsIp})"
+            "${result.target.hostname}  ->  ${result.dnsIp}"
         } else {
             "${result.target.hostname}  (no DNS)"
         }
@@ -47,9 +51,10 @@ class ResultAdapter : RecyclerView.Adapter<ResultAdapter.ViewHolder>() {
         }
         holder.tvTls443.text = "TLS 443: $tlsLabel"
 
-        val tcp80Str = result.tcp80Ms?.let { "${it} ms" } ?: "fail"
-        val tcp1194Str = result.tcp1194Ms?.let { "${it} ms" } ?: "fail"
-        holder.tvOtherPorts.text = "TCP 80: $tcp80Str   |   TCP 1194: $tcp1194Str"
+        val tcp80Str = result.tcp80Ms?.let { "${it}ms" } ?: "x"
+        val tcp1194Str = result.tcp1194Ms?.let { "${it}ms" } ?: "x"
+        val tcp8443Str = result.tcp8443Ms?.let { "${it}ms" } ?: "x"
+        holder.tvOtherPorts.text = "80: $tcp80Str  |  1194: $tcp1194Str  |  8443: $tcp8443Str"
         holder.tvRecommendation.text = "Try: ${result.recommendation}"
 
         val badgeText: String
