@@ -2,6 +2,7 @@
 <resources>
     <color name="brand_primary">#0D9488</color>
     <color name="brand_secondary">#0F766E</color>
+    <color name="ic_launcher_background">#0F172A</color>
     <color name="warning_bg">#FEF3C7</color>
     <color name="warning_text">#92400E</color>
     <color name="status_ok">#15803D</color>
