@@ -36,8 +36,16 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
           "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 5
 
+      - name: Prepare versioned APK filename
+        run: |
+          VERSION=$(grep -E 'versionName[[:space:]]*=' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/WindscribeTester-v${VERSION}.apk"
+          ls -lh dist/
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WindscribeTester-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: WindscribeTester-v${{ env.VERSION }}-APK
+          path: dist/WindscribeTester-v${{ env.VERSION }}.apk
