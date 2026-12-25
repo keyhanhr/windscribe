@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#0D9488</color>
+    <color name="brand_secondary">#0F766E</color>
+    <color name="warning_bg">#FEF3C7</color>
+    <color name="warning_text">#92400E</color>
+    <color name="status_ok">#15803D</color>
+    <color name="status_ok_bg">#DCFCE7</color>
+    <color name="status_warn">#B45309</color>
+    <color name="status_warn_bg">#FEF3C7</color>
+    <color name="status_fail">#B91C1C</color>
+    <color name="status_fail_bg">#FEE2E2</color>
+    <color name="text_muted">#64748B</color>
+</resources>
