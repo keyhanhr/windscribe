@@ -1,126 +1,95 @@
 package com.keyhan.windscribetester
 
-val CORE_PORTS = listOf(443, 8443, 80, 587, 1194)
+import android.content.Context
+import org.json.JSONArray
 
-val ALL_WINDSCRIBE_PORTS = listOf(
-    443, 8443, 80, 587, 1194,
-    8080, 21, 22, 123, 143, 3306, 54783
+val CORE_STEALTH_PORTS = listOf(443, 8443, 587, 80)
+val ALL_STEALTH_PORTS = listOf(443, 8443, 587, 80, 8080, 21, 22, 123, 143, 3306, 54783)
+
+val CORE_TCP_PORTS = listOf(443, 1194, 587, 80)
+val ALL_TCP_PORTS = listOf(443, 1194, 587, 80, 8080, 21, 22, 123, 143, 3306, 54783)
+
+data class DatacenterNode(
+    val hostname: String,
+    val ip: String,   // IKEv2 (UDP 500)
+    val ip2: String,  // OpenVPN TCP
+    val ip3: String   // Stealth & WStunnel (TLS)
 )
 
-data class ServerTarget(
-    val name: String,
+data class DatacenterTarget(
     val region: String,
-    val hostname: String,
+    val city: String,
+    val nick: String,
     val usaPriority: Int = 99,
-    val isMyPlan: Boolean = false
+    val isMyPlan: Boolean = false,
+    val nodes: List<DatacenterNode>
 ) {
+    val displayName: String
+        get() = if (nick.isNotBlank() && !nick.equals(city, ignoreCase = true)) {
+            "$city - $nick"
+        } else {
+            city
+        }
+
     val isUsa: Boolean
         get() = usaPriority in 1..3
 }
 
-data class ExpandedTarget(
-    val target: ServerTarget,
-    val resolvedIp: String,
-    val nodeIndex: Int,
-    val nodeTotal: Int
-)
-
-enum class TlsStatus {
-    OK,
-    TLS_RESP,
-    BLOCKED,
-    TIMEOUT
-}
-
-data class ProbeResult(
-    val target: ServerTarget,
-    val dnsIp: String? = null,
-    val nodeIndex: Int = 1,
-    val nodeTotal: Int = 1,
-    val openPorts: Map<Int, Long> = emptyMap(),
-    val tls443Ms: Long? = null,
-    val tls443Status: TlsStatus = TlsStatus.BLOCKED,
-    val tls8443Ms: Long? = null,
-    val tls8443Status: TlsStatus = TlsStatus.BLOCKED,
-    val bestMs: Long? = null,
-    val recommendation: String = "Blocked / Unreachable",
-    val isReachable: Boolean = false
+data class ProtocolPortHit(
+    val protocol: String,
+    val port: Int,
+    val rttMs: Long
 ) {
-    val hasTlsOpen: Boolean
-        get() = tls443Status == TlsStatus.OK ||
-            tls443Status == TlsStatus.TLS_RESP ||
-            tls8443Status == TlsStatus.OK ||
-            tls8443Status == TlsStatus.TLS_RESP
+    fun formatShort(): String = "$protocol : $port (${rttMs} ms)"
 }
 
-val DEFAULT_SERVERS = listOf(
-    // My Plan (Free + Purchased: 14 regions)
-    ServerTarget("US East", "USA (Priority 1)", "us-east.windscribe.com", usaPriority = 1, isMyPlan = true),
-    ServerTarget("US Central", "USA (Priority 2)", "us-central.windscribe.com", usaPriority = 2, isMyPlan = true),
-    ServerTarget("US West", "USA (Priority 3)", "us-west.windscribe.com", usaPriority = 3, isMyPlan = true),
-    ServerTarget("Switzerland", "Europe", "ch.windscribe.com", usaPriority = 10, isMyPlan = true),
-    ServerTarget("Germany", "Europe", "de.windscribe.com", usaPriority = 20, isMyPlan = true),
-    ServerTarget("Netherlands", "Europe", "nl.windscribe.com", usaPriority = 21, isMyPlan = true),
-    ServerTarget("UK", "Europe", "uk.windscribe.com", usaPriority = 22, isMyPlan = true),
-    ServerTarget("France", "Europe", "fr.windscribe.com", usaPriority = 23, isMyPlan = true),
-    ServerTarget("Canada East", "North America", "ca.windscribe.com", usaPriority = 30, isMyPlan = true),
-    ServerTarget("Canada West", "North America", "ca-west.windscribe.com", usaPriority = 31, isMyPlan = true),
-    ServerTarget("Norway", "Europe", "no.windscribe.com", usaPriority = 40, isMyPlan = true),
-    ServerTarget("Romania", "Europe", "ro.windscribe.com", usaPriority = 41, isMyPlan = true),
-    ServerTarget("Hong Kong", "Asia", "hk.windscribe.com", usaPriority = 50, isMyPlan = true),
-    ServerTarget("Turkey", "Europe / Asia", "tr.windscribe.com", usaPriority = 51, isMyPlan = true),
-
-    // Additional Verified Regions (52 more = 66 total)
-    ServerTarget("Sweden", "Europe", "se.windscribe.com"),
-    ServerTarget("Denmark", "Europe", "dk.windscribe.com"),
-    ServerTarget("Finland", "Europe", "fi.windscribe.com"),
-    ServerTarget("Italy", "Europe", "it.windscribe.com"),
-    ServerTarget("Spain", "Europe", "es.windscribe.com"),
-    ServerTarget("Portugal", "Europe", "pt.windscribe.com"),
-    ServerTarget("Austria", "Europe", "at.windscribe.com"),
-    ServerTarget("Belgium", "Europe", "be.windscribe.com"),
-    ServerTarget("Czechia", "Europe", "cz.windscribe.com"),
-    ServerTarget("Poland", "Europe", "pl.windscribe.com"),
-    ServerTarget("Ireland", "Europe", "ie.windscribe.com"),
-    ServerTarget("Hungary", "Europe", "hu.windscribe.com"),
-    ServerTarget("Greece", "Europe", "gr.windscribe.com"),
-    ServerTarget("Bulgaria", "Europe", "bg.windscribe.com"),
-    ServerTarget("Ukraine", "Europe", "ua.windscribe.com"),
-    ServerTarget("Albania", "Europe", "al.windscribe.com"),
-    ServerTarget("Bosnia", "Europe", "ba.windscribe.com"),
-    ServerTarget("Croatia", "Europe", "hr.windscribe.com"),
-    ServerTarget("Estonia", "Europe", "ee.windscribe.com"),
-    ServerTarget("Latvia", "Europe", "lv.windscribe.com"),
-    ServerTarget("Lithuania", "Europe", "lt.windscribe.com"),
-    ServerTarget("Moldova", "Europe", "md.windscribe.com"),
-    ServerTarget("Serbia", "Europe", "rs.windscribe.com"),
-    ServerTarget("Slovakia", "Europe", "sk.windscribe.com"),
-    ServerTarget("Slovenia", "Europe", "si.windscribe.com"),
-    ServerTarget("Iceland", "Europe", "is.windscribe.com"),
-    ServerTarget("Luxembourg", "Europe", "lu.windscribe.com"),
-    ServerTarget("Cyprus", "Europe / Middle East", "cy.windscribe.com"),
-    ServerTarget("Georgia", "Europe / Caucasus", "ge.windscribe.com"),
-    ServerTarget("Singapore", "Asia", "sg.windscribe.com"),
-    ServerTarget("Japan", "Asia", "jp.windscribe.com"),
-    ServerTarget("South Korea", "Asia", "kr.windscribe.com"),
-    ServerTarget("Taiwan", "Asia", "tw.windscribe.com"),
-    ServerTarget("Malaysia", "Asia", "my.windscribe.com"),
-    ServerTarget("Thailand", "Asia", "th.windscribe.com"),
-    ServerTarget("Vietnam", "Asia", "vn.windscribe.com"),
-    ServerTarget("Philippines", "Asia", "ph.windscribe.com"),
-    ServerTarget("Indonesia", "Asia", "id.windscribe.com"),
-    ServerTarget("India", "Asia", "in.windscribe.com"),
-    ServerTarget("UAE", "Middle East", "ae.windscribe.com"),
-    ServerTarget("Israel", "Middle East", "il.windscribe.com"),
-    ServerTarget("Australia", "Oceania", "au.windscribe.com"),
-    ServerTarget("New Zealand", "Oceania", "nz.windscribe.com"),
-    ServerTarget("South Africa", "Africa", "za.windscribe.com"),
-    ServerTarget("Brazil", "South America", "br.windscribe.com"),
-    ServerTarget("Mexico", "North America", "mx.windscribe.com"),
-    ServerTarget("Argentina", "South America", "ar.windscribe.com"),
-    ServerTarget("Chile", "South America", "cl.windscribe.com"),
-    ServerTarget("Colombia", "South America", "co.windscribe.com"),
-    ServerTarget("Peru", "South America", "pe.windscribe.com"),
-    ServerTarget("Panama", "Central America", "pa.windscribe.com"),
-    ServerTarget("Ecuador", "South America", "ec.windscribe.com")
+data class DatacenterResult(
+    val target: DatacenterTarget,
+    val node: DatacenterNode,
+    val ikev2Ms: Long? = null,
+    val stealthPorts: Map<Int, Long> = emptyMap(),
+    val wstunnelMs: Long? = null,
+    val tcpPorts: Map<Int, Long> = emptyMap(),
+    val bestHit: ProtocolPortHit? = null,
+    val isReachable: Boolean = false
 )
+
+object DatacenterRepository {
+    private const val ASSET_FILE = "windscribe_datacenters.json"
+
+    fun loadFromAssets(context: Context): List<DatacenterTarget> {
+        val raw = context.assets.open(ASSET_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val arr = JSONArray(raw)
+        val result = ArrayList<DatacenterTarget>(arr.length())
+
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val nodesArr = obj.optJSONArray("nodes") ?: continue
+            val nodes = ArrayList<DatacenterNode>(nodesArr.length())
+            for (j in 0 until nodesArr.length()) {
+                val n = nodesArr.getJSONObject(j)
+                val hostname = n.optString("hostname")
+                val ip = n.optString("ip")
+                val ip2 = n.optString("ip2")
+                val ip3 = n.optString("ip3")
+                if (hostname.isNotEmpty() && ip.isNotEmpty() && ip2.isNotEmpty() && ip3.isNotEmpty()) {
+                    nodes.add(DatacenterNode(hostname, ip, ip2, ip3))
+                }
+            }
+            if (nodes.isEmpty()) continue
+
+            result.add(
+                DatacenterTarget(
+                    region = obj.optString("region"),
+                    city = obj.optString("city"),
+                    nick = obj.optString("nick"),
+                    usaPriority = obj.optInt("usaPriority", 99),
+                    isMyPlan = obj.optBoolean("isMyPlan", false),
+                    nodes = nodes
+                )
+            )
+        }
+
+        return result
+    }
+}

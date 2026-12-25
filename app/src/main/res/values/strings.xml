@@ -1,20 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Windscribe Tester</string>
-    <string name="app_subtitle">Deep multi-IP &amp; all-port Windscribe scanner (v1.2)</string>
-    <string name="vpn_warning">Turn OFF any active VPN before scanning so tests measure your real network.</string>
-    <string name="filter_usa">USA</string>
-    <string name="filter_my_plan">My Plan (14)</string>
-    <string name="filter_all">All (66)</string>
-    <string name="depth_fast">Fast (1/loc)</string>
-    <string name="depth_deep">Deep (5/loc)</string>
-    <string name="depth_ultra">Ultra (All IPs)</string>
-    <string name="ports_core">Core Ports (5)</string>
-    <string name="ports_all">All Ports (12)</string>
+    <string name="app_subtitle">City/datacenter scanner: IKEv2, Stealth, WStunnel &amp; TCP (v1.3)</string>
+    <string name="vpn_warning">Turn OFF VPN before scan. If previous scan got blocked, toggle Airplane Mode 10s first.</string>
+    <string name="filter_usa">USA (51)</string>
+    <string name="filter_my_plan">My Plan (68)</string>
+    <string name="filter_all">All (195)</string>
+    <string name="ports_core">Core Ports</string>
+    <string name="ports_all">All Ports (11)</string>
     <string name="sort_ping">Best Ping</string>
     <string name="sort_usa">USA Priority</string>
     <string name="btn_start_scan">Start Scan</string>
     <string name="btn_stop_scan">Stop</string>
     <string name="btn_add_server">+ Server</string>
-    <string name="status_idle">Ready. Pick scope, depth &amp; ports, then tap Start Scan.</string>
+    <string name="status_idle">Ready. Note: WireGuard/UDP needs account keys (not probed here).</string>
 </resources>

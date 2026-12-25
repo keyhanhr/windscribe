@@ -5,201 +5,254 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.net.Inet4Address
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.UnknownHostException
+import java.nio.ByteBuffer
+import java.security.SecureRandom
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 object ServerProber {
+    private const val IKEV2_TIMEOUT_MS = 2500
+    private const val STEALTH_TLS_TIMEOUT_MS = 2600
     private const val TCP_TIMEOUT_MS = 2200
-    private const val TLS_TIMEOUT_MS = 2800
+    private const val CHUNK_SIZE = 3
+    private const val CHUNK_DELAY_MS = 60L
 
-    /**
-     * Resolves all IPv4 addresses for each region hostname.
-     * [maxIpsPerHost] == 0 means keep ALL resolved IPs.
-     */
-    suspend fun expandTargets(
-        targets: List<ServerTarget>,
-        maxIpsPerHost: Int
-    ): Pair<List<ExpandedTarget>, List<ProbeResult>> = withContext(Dispatchers.IO) {
-        val semaphore = Semaphore(12)
-        val expandedList = mutableListOf<ExpandedTarget>()
-        val failedDns = mutableListOf<ProbeResult>()
+    private val random = SecureRandom()
 
-        val resolved = coroutineScope {
-            targets.map { target ->
-                async {
-                    semaphore.withPermit {
-                        try {
-                            val ips = InetAddress.getAllByName(target.hostname)
-                                .filterIsInstance<Inet4Address>()
-                                .mapNotNull { it.hostAddress }
-                                .distinct()
-                                .sorted()
-                            if (ips.isEmpty()) {
-                                target to emptyList<String>()
-                            } else {
-                                target to ips
-                            }
-                        } catch (_: UnknownHostException) {
-                            target to null
-                        } catch (_: Exception) {
-                            target to null
-                        }
-                    }
-                }
-            }.awaitAll()
-        }
+    suspend fun probeDatacenter(
+        target: DatacenterTarget,
+        stealthPortList: List<Int>,
+        tcpPortList: List<Int>
+    ): DatacenterResult = withContext(Dispatchers.IO) {
+        val node = target.nodes.first()
 
-        for ((target, ips) in resolved) {
-            if (ips == null || ips.isEmpty()) {
-                failedDns.add(
-                    ProbeResult(
-                        target = target,
-                        dnsIp = null,
-                        tls443Status = TlsStatus.BLOCKED,
-                        tls8443Status = TlsStatus.BLOCKED,
-                        recommendation = if (ips == null) {
-                            "DNS Failed (try DoH or VPN DNS)"
-                        } else {
-                            "No IPv4 Records Found"
-                        },
-                        isReachable = false
-                    )
-                )
-                continue
+        // 1. Real RFC 7296 IKE_SA_INIT UDP 500 probe on node.ip
+        val ikev2Ms = probeIkev2(node.ip, IKEV2_TIMEOUT_MS)
+
+        // 2. Real TLS handshake Stealth probes on node.ip3 (paced in small chunks)
+        val stealthOpen = LinkedHashMap<Int, Long>()
+        for (chunk in stealthPortList.chunked(CHUNK_SIZE)) {
+            val hits = coroutineScope {
+                chunk.map { port ->
+                    async { port to probeStealthTls(node.ip3, node.hostname, port, STEALTH_TLS_TIMEOUT_MS) }
+                }.awaitAll()
             }
-
-            val chosen = if (maxIpsPerHost > 0) ips.take(maxIpsPerHost) else ips
-            val total = chosen.size
-            chosen.forEachIndexed { idx, ip ->
-                expandedList.add(
-                    ExpandedTarget(
-                        target = target,
-                        resolvedIp = ip,
-                        nodeIndex = idx + 1,
-                        nodeTotal = total
-                    )
-                )
+            for ((port, ms) in hits) {
+                if (ms != null) stealthOpen[port] = ms
             }
+            delay(CHUNK_DELAY_MS)
         }
 
-        expandedList to failedDns
-    }
-
-    suspend fun probeExpandedTarget(
-        expanded: ExpandedTarget,
-        ports: List<Int>
-    ): ProbeResult = withContext(Dispatchers.IO) {
-        val target = expanded.target
-        val ip = expanded.resolvedIp
-
-        // Probe all requested TCP ports in parallel so 12 ports take ~2.2s total.
-        val tcpResults = coroutineScope {
-            ports.map { port ->
-                async { port to probeTcp(ip, port, TCP_TIMEOUT_MS) }
-            }.awaitAll()
-        }
-
-        val openPorts = LinkedHashMap<Int, Long>()
-        for ((port, ms) in tcpResults) {
-            if (ms != null) {
-                openPorts[port] = ms
-            }
-        }
-
-        // Run TLS handshake probes on 443 and 8443 in parallel when open.
-        val (tls443Pair, tls8443Pair) = coroutineScope {
-            val d443 = async {
-                if (openPorts.containsKey(443)) {
-                    probeTls(ip, target.hostname, 443, TLS_TIMEOUT_MS)
-                } else {
-                    TlsStatus.BLOCKED to null
-                }
-            }
-            val d8443 = async {
-                if (openPorts.containsKey(8443)) {
-                    probeTls(ip, target.hostname, 8443, TLS_TIMEOUT_MS)
-                } else {
-                    TlsStatus.BLOCKED to null
-                }
-            }
-            d443.await() to d8443.await()
-        }
-
-        val (tls443Status, tls443Ms) = tls443Pair
-        val (tls8443Status, tls8443Ms) = tls8443Pair
-
-        val tls443Open = tls443Status == TlsStatus.OK || tls443Status == TlsStatus.TLS_RESP
-        val tls8443Open = tls8443Status == TlsStatus.OK || tls8443Status == TlsStatus.TLS_RESP
-
-        val bestMs = when {
-            tls443Ms != null && tls443Open -> tls443Ms
-            tls8443Ms != null && tls8443Open -> tls8443Ms
-            tls443Open && openPorts.containsKey(443) -> openPorts[443]
-            tls8443Open && openPorts.containsKey(8443) -> openPorts[8443]
-            else -> openPorts.values.minOrNull()
-        }
-
-        val isReachable = openPorts.isNotEmpty()
-        val recommendations = mutableListOf<String>()
-
-        when {
-            tls443Open -> recommendations.add("Stealth:443 / WStunnel:443 / TCP:443")
-            openPorts.containsKey(443) -> recommendations.add("TCP:443 (TLS DPI?)")
-        }
-
-        when {
-            tls8443Open -> recommendations.add("Stealth:8443 / WStunnel:8443")
-            openPorts.containsKey(8443) -> recommendations.add("Stealth:8443")
-        }
-
-        val altStealthPorts = openPorts.keys.filter { it != 443 && it != 8443 && it != 1194 }
-        for (port in altStealthPorts.take(4)) {
-            recommendations.add("Stealth/TCP:$port")
-        }
-
-        if (openPorts.containsKey(1194)) {
-            recommendations.add("TCP:1194")
-        }
-
-        val recommendationText = if (recommendations.isEmpty()) {
-            "Blocked / Unreachable"
+        // 3. WStunnel : 443 reuses ip3:443 TLS result (no duplicate hit)
+        val wstunnelMs = if (stealthPortList.contains(443)) {
+            stealthOpen[443]
         } else {
-            recommendations.joinToString("  |  ")
+            probeStealthTls(node.ip3, node.hostname, 443, STEALTH_TLS_TIMEOUT_MS)
         }
 
-        ProbeResult(
+        // 4. OpenVPN TCP probes on node.ip2 (paced in small chunks)
+        val tcpOpen = LinkedHashMap<Int, Long>()
+        for (chunk in tcpPortList.chunked(CHUNK_SIZE)) {
+            val hits = coroutineScope {
+                chunk.map { port ->
+                    async { port to probeTcp(node.ip2, port, TCP_TIMEOUT_MS) }
+                }.awaitAll()
+            }
+            for ((port, ms) in hits) {
+                if (ms != null) tcpOpen[port] = ms
+            }
+            delay(CHUNK_DELAY_MS)
+        }
+
+        // Prefer verified IKEv2 / Stealth / WStunnel hits before raw TCP.
+        val primaryHits = mutableListOf<ProtocolPortHit>()
+        if (ikev2Ms != null) {
+            primaryHits.add(ProtocolPortHit("IKEv2", 500, ikev2Ms))
+        }
+        for ((port, ms) in stealthOpen) {
+            primaryHits.add(ProtocolPortHit("Stealth", port, ms))
+        }
+        if (wstunnelMs != null) {
+            primaryHits.add(ProtocolPortHit("WStunnel", 443, wstunnelMs))
+        }
+
+        val tcpHits = tcpOpen.map { (port, ms) -> ProtocolPortHit("TCP", port, ms) }
+
+        val bestHit = primaryHits.minByOrNull { it.rttMs } ?: tcpHits.minByOrNull { it.rttMs }
+
+        DatacenterResult(
             target = target,
-            dnsIp = ip,
-            nodeIndex = expanded.nodeIndex,
-            nodeTotal = expanded.nodeTotal,
-            openPorts = openPorts,
-            tls443Ms = tls443Ms,
-            tls443Status = tls443Status,
-            tls8443Ms = tls8443Ms,
-            tls8443Status = tls8443Status,
-            bestMs = bestMs,
-            recommendation = recommendationText,
-            isReachable = isReachable
+            node = node,
+            ikev2Ms = ikev2Ms,
+            stealthPorts = stealthOpen,
+            wstunnelMs = wstunnelMs,
+            tcpPorts = tcpOpen,
+            bestHit = bestHit,
+            isReachable = bestHit != null
         )
     }
 
-    private fun probeTcp(ip: String, port: Int, timeoutMs: Int): Long? {
+    /**
+     * Sends a minimal RFC 7296 IKE_SA_INIT packet to UDP port 500 and validates
+     * that the reply matches our random 8-byte Initiator SPI.
+     */
+    private fun probeIkev2(ip: String, timeoutMs: Int): Long? {
+        var socket: DatagramSocket? = null
+        return try {
+            val spi = ByteArray(8).also { random.nextBytes(it) }
+            val keData = ByteArray(256).also { random.nextBytes(it) }
+            val nonceData = ByteArray(32).also { random.nextBytes(it) }
+
+            val propBody = ByteBuffer.allocate(36).apply {
+                // Transform 1: ENCR_AES_CBC (12), key length 256
+                put(3); put(0); putShort(12); put(1); put(0); putShort(12); putShort(0x800e.toShort()); putShort(256)
+                // Transform 2: PRF_HMAC_SHA2_256 (5)
+                put(3); put(0); putShort(8); put(2); put(0); putShort(5)
+                // Transform 3: INTEG_AUTH_HMAC_SHA2_256_128 (12)
+                put(3); put(0); putShort(8); put(3); put(0); putShort(12)
+                // Transform 4: DH_GROUP_14 (14)
+                put(0); put(0); putShort(8); put(4); put(0); putShort(14)
+            }.array()
+
+            val prop = ByteBuffer.allocate(8 + propBody.size).apply {
+                put(0); put(0); putShort((8 + propBody.size).toShort())
+                put(1); put(1); put(0); put(4)
+                put(propBody)
+            }.array()
+
+            val sa = ByteBuffer.allocate(4 + prop.size).apply {
+                put(34); put(0); putShort((4 + prop.size).toShort())
+                put(prop)
+            }.array()
+
+            val ke = ByteBuffer.allocate(8 + keData.size).apply {
+                put(40); put(0); putShort((8 + keData.size).toShort())
+                putShort(14); putShort(0)
+                put(keData)
+            }.array()
+
+            val nonce = ByteBuffer.allocate(4 + nonceData.size).apply {
+                put(0); put(0); putShort((4 + nonceData.size).toShort())
+                put(nonceData)
+            }.array()
+
+            val bodyLen = sa.size + ke.size + nonce.size
+            val packetBytes = ByteBuffer.allocate(28 + bodyLen).apply {
+                put(spi)
+                putLong(0L) // responder SPI
+                put(33)     // next payload = SA
+                put(0x20)   // version 2.0
+                put(34)     // exchange type = IKE_SA_INIT
+                put(0x08)   // flags = Initiator
+                putInt(0)   // message ID
+                putInt(28 + bodyLen)
+                put(sa)
+                put(ke)
+                put(nonce)
+            }.array()
+
+            val addr = InetAddress.getByName(ip)
+            socket = DatagramSocket()
+            socket.soTimeout = timeoutMs
+
+            val start = SystemClock.elapsedRealtime()
+            socket.send(DatagramPacket(packetBytes, packetBytes.size, addr, 500))
+
+            val respBuf = ByteArray(2048)
+            val respPkt = DatagramPacket(respBuf, respBuf.size)
+            socket.receive(respPkt)
+            val elapsed = SystemClock.elapsedRealtime() - start
+
+            if (respPkt.length >= 28) {
+                var spiMatch = true
+                for (i in 0 until 8) {
+                    if (respBuf[i] != spi[i]) {
+                        spiMatch = false
+                        break
+                    }
+                }
+                if (spiMatch) elapsed else null
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            socket?.close()
+        }
+    }
+
+    /**
+     * Connects to [ip3]:[port] and verifies a real TLS handshake response
+     * (either full success or genuine peer TLS alert/cert mismatch).
+     */
+    private fun probeStealthTls(ip3: String, hostname: String, port: Int, timeoutMs: Int): Long? {
+        var plainSocket: Socket? = null
+        var sslSocket: SSLSocket? = null
+        val start = SystemClock.elapsedRealtime()
+        return try {
+            plainSocket = Socket()
+            plainSocket.connect(InetSocketAddress(ip3, port), timeoutMs)
+            plainSocket.soTimeout = timeoutMs
+
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            sslSocket = factory.createSocket(plainSocket, hostname, port, true) as SSLSocket
+            sslSocket.soTimeout = timeoutMs
+            sslSocket.startHandshake()
+
+            SystemClock.elapsedRealtime() - start
+        } catch (_: SocketTimeoutException) {
+            null
+        } catch (e: SSLHandshakeException) {
+            val msg = (e.message ?: "").lowercase()
+            if (
+                msg.contains("reset") ||
+                msg.contains("closed") ||
+                msg.contains("terminated") ||
+                msg.contains("eof") ||
+                msg.contains("timed out") ||
+                msg.contains("timeout") ||
+                msg.contains("broken pipe")
+            ) {
+                null
+            } else {
+                // Server responded with a genuine TLS alert/certificate check.
+                (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+            }
+        } catch (_: SSLException) {
+            null
+        } catch (_: IOException) {
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                sslSocket?.close()
+            } catch (_: IOException) {
+            }
+            try {
+                plainSocket?.close()
+            } catch (_: IOException) {
+            }
+        }
+    }
+
+    private fun probeTcp(ip2: String, port: Int, timeoutMs: Int): Long? {
         val socket = Socket()
         return try {
             val start = SystemClock.elapsedRealtime()
-            socket.connect(InetSocketAddress(ip, port), timeoutMs)
+            socket.connect(InetSocketAddress(ip2, port), timeoutMs)
             SystemClock.elapsedRealtime() - start
         } catch (_: IOException) {
             null
@@ -208,50 +261,6 @@ object ServerProber {
         } finally {
             try {
                 socket.close()
-            } catch (_: IOException) {
-            }
-        }
-    }
-
-    private fun probeTls(ip: String, hostname: String, port: Int, timeoutMs: Int): Pair<TlsStatus, Long?> {
-        var plainSocket: Socket? = null
-        var sslSocket: SSLSocket? = null
-        return try {
-            val start = SystemClock.elapsedRealtime()
-            plainSocket = Socket()
-            plainSocket.connect(InetSocketAddress(ip, port), timeoutMs)
-            plainSocket.soTimeout = timeoutMs
-
-            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            sslSocket = factory.createSocket(plainSocket, hostname, port, true) as SSLSocket
-            sslSocket.soTimeout = timeoutMs
-            sslSocket.startHandshake()
-
-            val elapsed = SystemClock.elapsedRealtime() - start
-            TlsStatus.OK to elapsed
-        } catch (_: SocketTimeoutException) {
-            TlsStatus.TIMEOUT to null
-        } catch (e: SSLHandshakeException) {
-            val msg = (e.message ?: "").lowercase()
-            if (msg.contains("reset") || msg.contains("closed") || msg.contains("terminated")) {
-                TlsStatus.BLOCKED to null
-            } else {
-                // Server responded with a TLS alert / certificate mismatch — path is open.
-                TlsStatus.TLS_RESP to null
-            }
-        } catch (_: SSLException) {
-            TlsStatus.BLOCKED to null
-        } catch (_: IOException) {
-            TlsStatus.BLOCKED to null
-        } catch (_: Exception) {
-            TlsStatus.TIMEOUT to null
-        } finally {
-            try {
-                sslSocket?.close()
-            } catch (_: IOException) {
-            }
-            try {
-                plainSocket?.close()
             } catch (_: IOException) {
             }
         }
